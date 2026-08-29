@@ -316,6 +316,122 @@ namespace DSHLauncher
     }
 
     /// <summary>
+    /// Slim themed vertical scrollbar used next to the log view (the native
+    /// RichTextBox scrollbar is white and clashes with the dark theme).
+    /// </summary>
+    class ThemeVScroll : Control
+    {
+        public event Action<int> Scrolled;
+
+        int pos = 0;
+        int maxPos = 0;
+        int page = 1;
+        bool dragging = false;
+        bool hover = false;
+        int dragStartY = 0;
+        int dragStartPos = 0;
+        Rectangle thumbRect = Rectangle.Empty;
+
+        public ThemeVScroll()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint
+                | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            BackColor = Theme.LogBg;
+            Width = 12;
+        }
+
+        public void SetState(int newPos, int newMaxPos, int newPage)
+        {
+            pos = Math.Max(0, Math.Min(newPos, Math.Max(0, newMaxPos)));
+            maxPos = Math.Max(0, newMaxPos);
+            page = Math.Max(1, newPage);
+            Invalidate();
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button != MouseButtons.Left) return;
+            if (thumbRect.Contains(e.Location))
+            {
+                dragging = true;
+                dragStartY = e.Y;
+                dragStartPos = pos;
+                Capture = true;
+                Invalidate();
+                return;
+            }
+            if (maxPos > 0)
+            {
+                int thumbH = ThumbHeight();
+                int trackH = Math.Max(1, Height);
+                int newPos = (int)Math.Round((e.Y - thumbH / 2f) * (float)maxPos / Math.Max(1, trackH - thumbH));
+                pos = Math.Max(0, Math.Min(newPos, maxPos));
+                Invalidate();
+                if (Scrolled != null) Scrolled(pos);
+            }
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (dragging)
+            {
+                int thumbH = ThumbHeight();
+                int trackH = Math.Max(1, Height);
+                int newPos = dragStartPos + (int)Math.Round((e.Y - dragStartY) * (float)maxPos / Math.Max(1, trackH - thumbH));
+                pos = Math.Max(0, Math.Min(newPos, maxPos));
+                Invalidate();
+                if (Scrolled != null) Scrolled(pos);
+                return;
+            }
+            bool h = thumbRect.Contains(e.Location);
+            if (h != hover) { hover = h; Invalidate(); }
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (e.Button == MouseButtons.Left) { dragging = false; Capture = false; }
+        }
+
+        int ThumbHeight()
+        {
+            int trackH = Height;
+            int total = maxPos + page;
+            if (total <= 0) return trackH;
+            return Math.Max(28, (int)(trackH * (float)page / total));
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (SolidBrush b = new SolidBrush(Theme.ScrollTrack)) g.FillRectangle(b, ClientRectangle);
+            int thumbH = ThumbHeight();
+            int thumbY = 0;
+            if (maxPos > 0)
+                thumbY = (int)((Height - thumbH) * (float)pos / maxPos);
+            thumbRect = new Rectangle(1, thumbY, Width - 3, thumbH);
+            Color c = dragging ? Theme.ScrollThumbDrag : (hover ? Theme.ScrollThumbHover : Theme.ScrollThumb);
+            using (GraphicsPath gp = RoundedRect(thumbRect, (Width - 3) / 2))
+            using (SolidBrush tb = new SolidBrush(c)) g.FillPath(tb, gp);
+        }
+
+        static GraphicsPath RoundedRect(Rectangle r, int radius)
+        {
+            GraphicsPath p = new GraphicsPath();
+            int d = radius * 2;
+            p.AddArc(r.X, r.Y, d, d, 180, 90);
+            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+    }
+
+    /// <summary>
     /// Read-only log console built on RichTextBox: native text selection,
     /// Ctrl+C copy, Ctrl+A select-all, plus a coloured line per message.
     /// </summary>
@@ -331,7 +447,7 @@ namespace DSHLauncher
             DetectUrls = false;
             WordWrap = true;
             HideSelection = false;
-            ScrollBars = RichTextBoxScrollBars.Vertical;
+            ScrollBars = RichTextBoxScrollBars.None;
             ShortcutsEnabled = true;
         }
 
@@ -348,6 +464,142 @@ namespace DSHLauncher
             ScrollToCaret();
         }
 
+        [DllImport("user32.dll")]
+        static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, ref RECT lParam);
+
+        [DllImport("user32.dll")]
+        static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+
+        const int EM_SETRECT = 0x00B3;
+        int rightInset = 0;
+
+        /// <summary>
+        /// Reserve a right-side strip for the watermark: the text formats and
+        /// scrolls only in the area left of the strip, so log lines never run
+        /// underneath the watermark image.
+        /// </summary>
+        public void SetWatermarkInset(int inset)
+        {
+            rightInset = inset;
+            ApplyContentRect();
+        }
+
+        void ApplyContentRect()
+        {
+            if (!IsHandleCreated || rightInset <= 0) return;
+            RECT rc = new RECT { Left = 0, Top = 0, Right = Math.Max(0, Width - rightInset), Bottom = Height };
+            SendMessage(Handle, EM_SETRECT, IntPtr.Zero, ref rc);
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            ApplyContentRect();
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            ApplyContentRect();
+        }
+
+        // ---- themed scrollbar sync ----
+
+        [DllImport("user32.dll")]
+        static extern bool GetScrollInfo(IntPtr hWnd, int fnBar, ref SCROLLINFO lpsi);
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct SCROLLINFO
+        {
+            public int cbSize;
+            public int fMask;
+            public int nMin;
+            public int nMax;
+            public int nPage;
+            public int nPos;
+            public int nTrackPos;
+        }
+
+        const int SB_VERT = 1;
+        const int SIF_ALL = 0x17;
+        const int WM_VSCROLL = 0x0115;
+        const int SB_THUMBPOSITION = 4;
+
+        ThemeVScroll vbar;
+
+        public void AttachVScroll(ThemeVScroll v)
+        {
+            vbar = v;
+            v.Scrolled += delegate (int newPos) { SetScrollPos(newPos); };
+            SyncVBar();
+        }
+
+        void SetScrollPos(int newPos)
+        {
+            if (!IsHandleCreated) return;
+            SendMessage(Handle, WM_VSCROLL, new IntPtr(SB_THUMBPOSITION | (newPos << 16)), IntPtr.Zero);
+            SyncVBar();
+        }
+
+        void SyncVBar()
+        {
+            if (vbar == null || !IsHandleCreated) return;
+            SCROLLINFO si = new SCROLLINFO();
+            si.cbSize = Marshal.SizeOf(typeof(SCROLLINFO));
+            si.fMask = SIF_ALL;
+            if (GetScrollInfo(Handle, SB_VERT, ref si))
+            {
+                int max = Math.Max(0, si.nMax - si.nPage + 1);
+                vbar.SetState(si.nPos, max, si.nPage);
+            }
+        }
+
+        protected override void OnVScroll(EventArgs e)
+        {
+            base.OnVScroll(e);
+            SyncVBar();
+        }
+
+    }
+
+    /// <summary>
+    /// Bottom-right watermark overlay drawn above the log view. Mouse events
+    /// pass through via WM_NCHITTEST so the log view keeps native selection.
+    /// </summary>
+    class Watermark : Control
+    {
+        readonly Image image;
+
+        public Watermark(Image img)
+        {
+            image = img;
+            // SupportsTransparentBackColor keeps the PNG alpha channel. Do NOT
+            // enable OptimizedDoubleBuffer (its backing bitmap is opaque) and
+            // do NOT use WS_EX_TRANSPARENT (it fights WinForms' transparent
+            // painting and leaves a grey rectangle behind).
+            SetStyle(ControlStyles.SupportsTransparentBackColor | ControlStyles.UserPaint, true);
+            BackColor = Color.Transparent;
+            Size = img.Size;
+        }
+
+        // Mouse pass-through: route hit-testing to the log view underneath.
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == 0x0084) // WM_NCHITTEST
+            {
+                m.Result = (IntPtr)(-1); // HTTRANSPARENT
+                return;
+            }
+            base.WndProc(ref m);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            if (image != null) e.Graphics.DrawImage(image, 0, 0, image.Width, image.Height);
+        }
     }
 
     class MainForm : Form
@@ -413,6 +665,7 @@ namespace DSHLauncher
         Label status;
         Label header;
         LogView log;
+        Watermark wm;
         LinkLabel changeLink;
         OptionCard rbNpx;
         OptionCard rbSource;
@@ -437,6 +690,7 @@ namespace DSHLauncher
             split.FixedPanel = FixedPanel.Panel1;
             split.SplitterWidth = 6;
             split.BackColor = Theme.PanelEdge;
+            split.Panel2.BackColor = Theme.LogBg;
 
             // ---------- left: branding + controls ----------
             Panel1_Frame();
@@ -456,13 +710,50 @@ namespace DSHLauncher
             log = new LogView();
             log.Dock = DockStyle.Fill;
 
+            ThemeVScroll vbar = new ThemeVScroll();
+            vbar.Dock = DockStyle.Right;
+
             split.Panel2.Controls.Add(log);
+            split.Panel2.Controls.Add(vbar);
             split.Panel2.Controls.Add(header);
+
+            AddWatermark();
+
+            log.AttachVScroll(vbar);
 
             Controls.Add(split);
             Log("> DSH 桌面启动器就绪。点击左侧按钮开始。");
             Log("> 监听端口: " + Url);
             Log("> dsh web 日志将实时显示在下方。");
+        }
+
+        void AddWatermark()
+        {
+            try
+            {
+                using (Stream rs = Assembly.GetExecutingAssembly().GetManifestResourceStream("DSHLauncher.watermark.png"))
+                {
+                    if (rs == null) return;
+                    wm = new Watermark(new Bitmap(rs));
+                }
+                split.Panel2.Controls.Add(wm);
+                wm.BringToFront();
+                split.Panel2.Resize += delegate { PositionWatermark(); };
+                PositionWatermark();
+                // Keep log text out of the watermark strip: format and scroll
+                // only in the area left of the image.
+                log.SetWatermarkInset(wm.Width + 28);
+            }
+            catch { }
+        }
+
+        void PositionWatermark()
+        {
+            if (wm == null) return;
+            const int margin = 14;
+            wm.Location = new Point(
+                split.Panel2.ClientSize.Width - wm.Width - margin,
+                split.Panel2.ClientSize.Height - wm.Height - margin);
         }
 
         void Panel1_Frame()
