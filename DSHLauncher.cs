@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -100,18 +100,20 @@ namespace DSHLauncher
             get { return false; }
         }
 
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            // Initialize the buffer with the panel background so anti-aliased
+            // rounded corners blend against it instead of uninitialized pixels
+            // (which previously showed as a dark frame).
+            e.Graphics.Clear(Theme.Bg);
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
+            g.Clear(Theme.Bg);
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            Rectangle r = new Rectangle(0, 0, Width - 1, Height - 1);
-            // Fill the corner areas with the parent's background first, so the
-            // rounded shape never leaves dark/black corners behind.
-            Color cornerBg = (Parent != null) ? Parent.BackColor : Theme.Bg;
-            using (SolidBrush bgBrush = new SolidBrush(cornerBg))
-            {
-                g.FillRectangle(bgBrush, ClientRectangle);
-            }
+            Rectangle r = new Rectangle(0, 0, Width, Height);
             Color c = press ? PressColor : (hover ? HoverColor : FillColor);
             if (!Enabled) c = Color.FromArgb(110, c); // dim clearly while disabled
             using (SolidBrush b = new SolidBrush(c)) g.FillPath(b, Rounded(r, Radius));
@@ -133,315 +135,70 @@ namespace DSHLauncher
         }
     }
 
-    static class Theme
-    {
-        public static readonly Color Bg = Color.FromArgb(27, 30, 36);
-        public static readonly Color Text = Color.FromArgb(232, 233, 237);
-        public static readonly Color Muted = Color.FromArgb(150, 156, 165);
-        public static readonly Color HeaderBg = Color.FromArgb(17, 19, 23);
-        public static readonly Color HeaderText = Color.FromArgb(200, 203, 210);
-        public static readonly Color PanelEdge = Color.FromArgb(38, 42, 50);
-        public static readonly Color LogBg = Color.FromArgb(15, 17, 20);
-        public static readonly Color LogText = Color.FromArgb(214, 216, 220);
-        public static readonly Color Accent = Color.FromArgb(77, 107, 254);
-        public static readonly Color AccentHover = Color.FromArgb(99, 127, 255);
-        public static readonly Color AccentPress = Color.FromArgb(56, 82, 200);
-        public static readonly Color Danger = Color.FromArgb(224, 72, 77);
-        public static readonly Color DangerHover = Color.FromArgb(240, 90, 94);
-        public static readonly Color DangerPress = Color.FromArgb(190, 50, 55);
-        public static readonly Color ScrollTrack = Color.FromArgb(34, 38, 45);
-        public static readonly Color ScrollThumb = Color.FromArgb(76, 82, 92);
-        public static readonly Color ScrollThumbHover = Color.FromArgb(96, 103, 115);
-        public static readonly Color ScrollThumbDrag = Color.FromArgb(116, 124, 138);
-    }
-
     /// <summary>
-    /// Self-drawn log console: paints the watermark image first (fixed at the
-    /// bottom-right of the client area) and every text line afterwards, so text
-    /// always renders in front of the picture. Auto-scroll, wheel scrolling, a
-    /// slim themed scrollbar (drag / click-to-jump / hover highlight), and
-    /// Ctrl+C / context-menu copy.
+    /// Card-style radio option (used for launch-mode selection). Drawn as a
+    /// rounded tile with title + subtitle and a selection dot; keeps RadioButton
+    /// semantics so the existing CheckedChanged logic is untouched.
     /// </summary>
-    class LogView : Control
+    class OptionCard : RadioButton
     {
-        class Row
+        public string Title { get; set; }
+        public string Subtitle { get; set; }
+
+        bool hover = false;
+
+        public OptionCard()
         {
-            public string Ts;
-            public string Text;
-            public Color Color;
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint
+                | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            AutoSize = false;
+            Size = new Size(224, 58);
+            BackColor = Theme.Card;
+            ForeColor = Theme.Text;
+            Font = new Font("Microsoft YaHei UI", 9F);
+            Cursor = Cursors.Hand;
+            TabStop = false;
         }
 
-        const int SBW = 10;        // themed scrollbar width
-        const int SBMargin = 3;    // scrollbar right margin
+        protected override bool ShowFocusCues { get { return false; } }
 
-        readonly List<Row> rows = new List<Row>();
-        readonly Image watermark;
-        readonly StringFormat fmt = StringFormat.GenericTypographic;
-        readonly Dictionary<Color, SolidBrush> brushes = new Dictionary<Color, SolidBrush>();
-        readonly SolidBrush mutedBrush;
-        readonly SolidBrush bgBrush;
-        readonly SolidBrush trackBrush;
-        static readonly Graphics measureG = Graphics.FromHwnd(IntPtr.Zero);
-        bool autoScroll = true;
-        float lineHeight;
-        int scrollPos = 0;
-        bool dragging = false;
-        bool thumbHover = false;
-        int dragStartY = 0;
-        int dragStartScroll = 0;
-        Rectangle thumbRect = Rectangle.Empty;
-
-        public LogView(Image watermark)
+        protected override void OnPaintBackground(PaintEventArgs e)
         {
-            this.watermark = watermark;
-            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer
-                | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
-            BackColor = Theme.LogBg;
-            ForeColor = Theme.LogText;
-            Font = new Font("Consolas", 9.5F);
-            TabStop = true;
-            lineHeight = Math.Max(1f, Font.GetHeight() + 3f);
-            mutedBrush = new SolidBrush(Theme.Muted);
-            bgBrush = new SolidBrush(Theme.LogBg);
-            trackBrush = new SolidBrush(Theme.ScrollTrack);
-
-            ContextMenuStrip menu = new ContextMenuStrip();
-            menu.Items.Add("复制全部日志", null, delegate { CopyAll(); });
-            ContextMenuStrip = menu;
+            e.Graphics.Clear(Theme.Bg);
         }
 
-        public void AddLine(string timestamp, string message, Color color)
-        {
-            rows.Add(new Row { Ts = timestamp, Text = message, Color = color });
-            if (autoScroll) scrollPos = MaxScroll();
-            Invalidate();
-        }
-
-        void CopyAll()
-        {
-            StringBuilder b = new StringBuilder();
-            foreach (Row r in rows) b.AppendLine(r.Ts + "  " + r.Text);
-            try { Clipboard.SetText(b.ToString()); } catch { }
-        }
-
-        protected override void OnKeyDown(KeyEventArgs e)
-        {
-            base.OnKeyDown(e);
-            if (e.Control && e.KeyCode == Keys.C) CopyAll();
-        }
-
-        protected override void OnMouseWheel(MouseEventArgs e)
-        {
-            base.OnMouseWheel(e);
-            int steps = e.Delta / 120;
-            scrollPos -= steps * (int)Math.Ceiling(lineHeight) * 2;
-            ClampScroll();
-            UpdateAutoScroll();
-            Invalidate();
-        }
-
-        protected override void OnMouseDown(MouseEventArgs e)
-        {
-            base.OnMouseDown(e);
-            if (e.Button != MouseButtons.Left) return;
-
-            if (thumbRect.Contains(e.Location))
-            {
-                dragging = true;
-                dragStartY = e.Y;
-                dragStartScroll = scrollPos;
-                Capture = true;
-                Invalidate();
-                return;
-            }
-
-            // click on the track: page-jump, centering the thumb on the click
-            if (e.X >= ClientSize.Width - SBW - 4 && e.Y >= 2 && e.Y <= ClientSize.Height - 2)
-            {
-                int total = ComputeTotal();
-                int clientH = ClientSize.Height;
-                int maxScroll = Math.Max(0, total - clientH);
-                if (maxScroll > 0)
-                {
-                    float trackH = Math.Max(10f, clientH - 4f);
-                    int thumbH = ThumbHeight(total, clientH, trackH);
-                    float center = e.Y - thumbH / 2f - 2f;
-                    scrollPos = (int)Math.Round(center * maxScroll / Math.Max(1f, trackH - thumbH));
-                    ClampScroll();
-                    UpdateAutoScroll();
-                    Invalidate();
-                }
-            }
-        }
-
-        protected override void OnMouseMove(MouseEventArgs e)
-        {
-            base.OnMouseMove(e);
-            if (dragging)
-            {
-                int total = ComputeTotal();
-                int clientH = ClientSize.Height;
-                int maxScroll = Math.Max(0, total - clientH);
-                float trackH = Math.Max(10f, clientH - 4f);
-                int thumbH = ThumbHeight(total, clientH, trackH);
-                scrollPos = dragStartScroll
-                    + (int)Math.Round((e.Y - dragStartY) * (float)maxScroll / Math.Max(1f, trackH - thumbH));
-                ClampScroll();
-                UpdateAutoScroll();
-                Invalidate();
-                return;
-            }
-
-            bool nowHover = thumbRect.Contains(e.Location);
-            if (nowHover != thumbHover)
-            {
-                thumbHover = nowHover;
-                Invalidate();
-            }
-        }
-
-        protected override void OnMouseUp(MouseEventArgs e)
-        {
-            base.OnMouseUp(e);
-            if (e.Button == MouseButtons.Left)
-            {
-                dragging = false;
-                Capture = false;
-            }
-        }
-
-        protected override void OnResize(EventArgs e)
-        {
-            base.OnResize(e);
-            ClampScroll();
-            if (autoScroll) scrollPos = MaxScroll();
-            Invalidate();
-        }
-
-        int TextWidth()
-        {
-            return Math.Max(40, ClientSize.Width - SBW - 12);
-        }
-
-        float RowHeight(string text, float width)
-        {
-            SizeF size = measureG.MeasureString(text, Font, new SizeF(width, 10000f), fmt);
-            return Math.Max(1f, (float)Math.Ceiling(size.Height / lineHeight)) * lineHeight;
-        }
-
-        int ComputeTotal()
-        {
-            int w = TextWidth();
-            float total = 8f;
-            foreach (Row r in rows)
-            {
-                SizeF ts = measureG.MeasureString(r.Ts, Font, new SizeF(w, 10000f), fmt);
-                float textW = Math.Max(10f, w - ts.Width - 8f);
-                total += RowHeight(r.Text, textW);
-            }
-            return (int)Math.Ceiling(total);
-        }
-
-        int MaxScroll()
-        {
-            return Math.Max(0, ComputeTotal() - ClientSize.Height);
-        }
-
-        void ClampScroll()
-        {
-            int max = MaxScroll();
-            if (scrollPos < 0) scrollPos = 0;
-            if (scrollPos > max) scrollPos = max;
-        }
-
-        void UpdateAutoScroll()
-        {
-            autoScroll = scrollPos >= MaxScroll() - 2;
-        }
-
-        int ThumbHeight(int total, int clientH, float trackH)
-        {
-            return Math.Max(28, (int)(trackH * (float)clientH / Math.Max(1, total)));
-        }
-
-        SolidBrush BrushFor(Color c)
-        {
-            SolidBrush b;
-            if (!brushes.TryGetValue(c, out b))
-            {
-                b = new SolidBrush(c);
-                brushes[c] = b;
-            }
-            return b;
-        }
+        protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hover = true; Invalidate(); }
+        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hover = false; Invalidate(); }
 
         protected override void OnPaint(PaintEventArgs e)
         {
-            base.OnPaint(e);
             Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.None;
-            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-            g.FillRectangle(bgBrush, ClientRectangle);
+            g.Clear(Theme.Bg);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Rectangle fill = new Rectangle(0, 0, Width, Height);
 
-            // 1. watermark first (background, fixed bottom-right)
-            if (watermark != null)
+            Color bg = Checked ? Theme.AccentSoft : (hover ? Theme.CardHi : Theme.Card);
+            using (SolidBrush b = new SolidBrush(bg)) g.FillPath(b, Rounded(fill, 10));
+
+            int cx = 18;
+            int cy = Height / 2;
+            if (Checked)
             {
-                int wmW = watermark.Width, wmH = watermark.Height;
-                int rightEdge = ClientSize.Width - SBW - 14;
-                int wmX = rightEdge - wmW;
-                int wmY = ClientSize.Height - wmH - 14;
-                if (wmX < 4) wmX = 4;
-                if (wmY < 4) wmY = 4;
-                g.DrawImage(watermark, wmX, wmY, wmW, wmH);
-            }
-
-            // 2. text lines afterwards → always in front of the picture
-            int w = TextWidth();
-            float x = 6f;
-            float y = 4f - scrollPos;
-            foreach (Row r in rows)
-            {
-                SizeF ts = measureG.MeasureString(r.Ts, Font, new SizeF(w, 10000f), fmt);
-                float textW = Math.Max(10f, w - ts.Width - 8f);
-                float rowH = RowHeight(r.Text, textW);
-
-                if (y + rowH > 0 && y < ClientSize.Height)
-                {
-                    g.DrawString(r.Ts, Font, mutedBrush, x, y, fmt);
-                    g.DrawString(r.Text, Font, BrushFor(r.Color), new RectangleF(x + ts.Width + 8f, y, textW, rowH + 4f), fmt);
-                }
-                y += rowH;
-            }
-
-            // 3. slim themed scrollbar (drawn last, on top)
-            int total = ComputeTotal();
-            int clientH = ClientSize.Height;
-            if (total > clientH)
-            {
-                int areaX = ClientSize.Width - SBW - SBMargin;
-                g.FillRectangle(trackBrush, areaX, 2, SBW, clientH - 4);
-                float trackH = Math.Max(10f, clientH - 4f);
-                int thumbH = ThumbHeight(total, clientH, trackH);
-                int maxScroll = Math.Max(0, total - clientH);
-                int thumbY = 2 + (int)((trackH - thumbH) * (float)scrollPos / Math.Max(1, maxScroll));
-                thumbRect = new Rectangle(areaX, thumbY, SBW, thumbH);
-                Color thumbColor = dragging ? Theme.ScrollThumbDrag
-                    : (thumbHover ? Theme.ScrollThumbHover : Theme.ScrollThumb);
-                using (GraphicsPath gp = RoundedRect(thumbRect, SBW / 2))
-                using (SolidBrush tb = new SolidBrush(thumbColor))
-                {
-                    g.SmoothingMode = SmoothingMode.AntiAlias;
-                    g.FillPath(tb, gp);
-                    g.SmoothingMode = SmoothingMode.None;
-                }
+                using (SolidBrush b = new SolidBrush(Theme.Accent)) g.FillEllipse(b, cx - 5, cy - 5, 10, 10);
+                using (SolidBrush b = new SolidBrush(Color.White)) g.FillEllipse(b, cx - 2, cy - 2, 4, 4);
             }
             else
             {
-                thumbRect = Rectangle.Empty;
+                using (Pen p = new Pen(Theme.Muted)) g.DrawEllipse(p, cx - 5, cy - 5, 10, 10);
             }
+
+            Color titleColor = Checked ? Theme.Text : Color.FromArgb(212, 216, 224);
+            TextRenderer.DrawText(g, Title, Font, new Point(cx + 14, 10), titleColor, TextFormatFlags.NoPadding);
+            TextRenderer.DrawText(g, Subtitle, new Font("Microsoft YaHei UI", 8.5F),
+                new Point(cx + 14, 30), Theme.Muted, TextFormatFlags.NoPadding);
         }
 
-        static GraphicsPath RoundedRect(Rectangle r, int radius)
+        static GraphicsPath Rounded(Rectangle r, int radius)
         {
             GraphicsPath p = new GraphicsPath();
             int d = radius * 2;
@@ -452,6 +209,145 @@ namespace DSHLauncher
             p.CloseFigure();
             return p;
         }
+    }
+
+    /// <summary>
+    /// Colored status badge: a dot whose colour reflects the current state
+    /// (idle / starting / running) plus a short label.
+    /// </summary>
+    class StatusBadge : Control
+    {
+        string text = "已停止";
+        Color dotColor = Theme.StatusIdle;
+
+        public StatusBadge()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint
+                | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw
+                | ControlStyles.SupportsTransparentBackColor, true);
+            BackColor = Color.Transparent;
+            Font = new Font("Microsoft YaHei UI", 9F);
+            Size = new Size(224, 22);
+        }
+
+        public void SetState(string t, Color c)
+        {
+            text = t;
+            dotColor = c;
+            if (InvokeRequired) BeginInvoke((Action)(delegate { Invalidate(); }));
+            else Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (SolidBrush b = new SolidBrush(dotColor)) g.FillEllipse(b, 1, 7, 9, 9);
+            TextRenderer.DrawText(g, text, Font, new Point(16, 3), Theme.Text, TextFormatFlags.NoPadding);
+        }
+    }
+
+    /// <summary>
+    /// Rounded card container used for the info / status block.
+    /// </summary>
+    class Card : Panel
+    {
+        public Card()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint
+                | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            BackColor = Theme.Bg;
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            e.Graphics.Clear(Theme.Bg);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(Theme.Bg);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Rectangle fill = new Rectangle(0, 0, Width, Height);
+            using (SolidBrush b = new SolidBrush(Theme.Card)) g.FillPath(b, Rounded(fill, 10));
+        }
+
+        static GraphicsPath Rounded(Rectangle r, int radius)
+        {
+            GraphicsPath p = new GraphicsPath();
+            int d = radius * 2;
+            p.AddArc(r.X, r.Y, d, d, 180, 90);
+            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+    }
+
+    static class Theme
+    {
+        public static readonly Color Bg = Color.FromArgb(21, 23, 29);
+        public static readonly Color Text = Color.FromArgb(228, 231, 238);
+        public static readonly Color Muted = Color.FromArgb(132, 140, 154);
+        public static readonly Color HeaderBg = Color.FromArgb(15, 17, 21);
+        public static readonly Color HeaderText = Color.FromArgb(172, 178, 190);
+        public static readonly Color PanelEdge = Color.FromArgb(42, 46, 55);
+        public static readonly Color Card = Color.FromArgb(30, 33, 41);
+        public static readonly Color CardHi = Color.FromArgb(38, 42, 52);
+        public static readonly Color CardEdge = Color.FromArgb(50, 55, 66);
+        public static readonly Color LogBg = Color.FromArgb(14, 16, 20);
+        public static readonly Color LogText = Color.FromArgb(206, 210, 218);
+        public static readonly Color Accent = Color.FromArgb(88, 118, 255);
+        public static readonly Color AccentHover = Color.FromArgb(110, 138, 255);
+        public static readonly Color AccentPress = Color.FromArgb(62, 90, 222);
+        public static readonly Color AccentSoft = Color.FromArgb(44, 52, 80);
+        public static readonly Color Danger = Color.FromArgb(224, 72, 77);
+        public static readonly Color DangerHover = Color.FromArgb(240, 90, 94);
+        public static readonly Color DangerPress = Color.FromArgb(190, 50, 55);
+        public static readonly Color ScrollTrack = Color.FromArgb(36, 40, 48);
+        public static readonly Color ScrollThumb = Color.FromArgb(72, 78, 90);
+        public static readonly Color ScrollThumbHover = Color.FromArgb(92, 99, 113);
+        public static readonly Color ScrollThumbDrag = Color.FromArgb(112, 120, 136);
+        public static readonly Color StatusOk = Color.FromArgb(72, 200, 120);
+        public static readonly Color StatusWarn = Color.FromArgb(240, 180, 88);
+        public static readonly Color StatusIdle = Color.FromArgb(112, 120, 134);
+    }
+
+    /// <summary>
+    /// Read-only log console built on RichTextBox: native text selection,
+    /// Ctrl+C copy, Ctrl+A select-all, plus a coloured line per message.
+    /// </summary>
+    class LogView : RichTextBox
+    {
+        public LogView()
+        {
+            ReadOnly = true;
+            BorderStyle = BorderStyle.None;
+            BackColor = Theme.LogBg;
+            ForeColor = Theme.LogText;
+            Font = new Font("Consolas", 9.5F);
+            DetectUrls = false;
+            WordWrap = true;
+            HideSelection = false;
+            ScrollBars = RichTextBoxScrollBars.Vertical;
+            ShortcutsEnabled = true;
+        }
+
+        public void AddLine(string timestamp, string message, Color color)
+        {
+            SelectionStart = TextLength;
+            SelectionLength = 0;
+            SelectionColor = Theme.Muted;
+            AppendText(timestamp + "  ");
+            SelectionColor = color;
+            AppendText(message + Environment.NewLine);
+            SelectionColor = ForeColor;
+            SelectionStart = TextLength;
+            ScrollToCaret();
+        }
+
     }
 
     class MainForm : Form
@@ -504,7 +400,6 @@ namespace DSHLauncher
         // ---- runtime state ----
         Process serverProc = null;
         string serverProcId = null;
-        MemoryStream watermarkStream = null;
         string dshRoot = null;          // resolved DeepSeek Harness root (source mode)
         string launchMode = "npx";      // "npx" | "source"
         bool configuring = false;       // guard for radio events during startup
@@ -513,12 +408,14 @@ namespace DSHLauncher
         SplitContainer split;
         RoundedButton btnStart;
         RoundedButton btnStop;
+        StatusBadge badge;
+        Card infoCard;
         Label status;
         Label header;
         LogView log;
         LinkLabel changeLink;
-        RadioButton rbNpx;
-        RadioButton rbSource;
+        OptionCard rbNpx;
+        OptionCard rbSource;
 
         public MainForm()
         {
@@ -529,8 +426,8 @@ namespace DSHLauncher
         void BuildUi()
         {
             Text = "DSH 桌面启动器";
-            ClientSize = new Size(1000, 640);
-            MinimumSize = new Size(780, 480);
+            ClientSize = new Size(1040, 660);
+            MinimumSize = new Size(900, 560);
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Theme.Bg;
             ForeColor = Theme.Text;
@@ -541,37 +438,22 @@ namespace DSHLauncher
             split.SplitterWidth = 6;
             split.BackColor = Theme.PanelEdge;
 
-            // ---------- left: branding + buttons ----------
+            // ---------- left: branding + controls ----------
             Panel1_Frame();
 
             // ---------- right: command-line log ----------
             header = new Label();
             header.Text = "命令行动态输出 · dsh web 实时日志";
             header.Dock = DockStyle.Top;
-            header.Height = 30;
-            header.Padding = new Padding(12, 6, 0, 0);
-            header.Font = new Font("Microsoft YaHei UI", 9F);
+            header.Height = 34;
+            header.Padding = new Padding(14, 8, 0, 0);
+            header.Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold);
             header.ForeColor = Theme.HeaderText;
             header.BackColor = Theme.HeaderBg;
             header.TextAlign = ContentAlignment.MiddleLeft;
 
-            // ---------- log view with watermark painted behind the text ----------
-            Image wmImage = null;
-            try
-            {
-                Stream rs = Assembly.GetExecutingAssembly().GetManifestResourceStream("DSHLauncher.watermark.png");
-                if (rs != null)
-                {
-                    watermarkStream = new MemoryStream();
-                    rs.CopyTo(watermarkStream);
-                    rs.Dispose();
-                    watermarkStream.Position = 0;
-                    wmImage = new Bitmap(watermarkStream);
-                }
-            }
-            catch { }
-
-            log = new LogView(wmImage);
+            // ---------- log view ----------
+            log = new LogView();
             log.Dock = DockStyle.Fill;
 
             split.Panel2.Controls.Add(log);
@@ -587,28 +469,34 @@ namespace DSHLauncher
         {
             Panel p = split.Panel1;
             p.BackColor = Theme.Bg;
-            p.Padding = new Padding(16);
 
             Label title = new Label();
             title.Text = "DSH 桌面启动器";
-            title.Location = new Point(16, 16);
-            title.Size = new Size(200, 30);
-            title.Font = new Font("Microsoft YaHei UI", 13F, FontStyle.Bold);
+            title.Location = new Point(20, 20);
+            title.Size = new Size(224, 30);
+            title.Font = new Font("Microsoft YaHei UI", 15F, FontStyle.Bold);
             title.ForeColor = Theme.Text;
 
             Label subtitle = new Label();
             subtitle.Text = "DeepSeek Harness";
-            subtitle.Location = new Point(17, 48);
-            subtitle.Size = new Size(200, 20);
+            subtitle.Location = new Point(21, 54);
+            subtitle.Size = new Size(224, 20);
             subtitle.Font = new Font("Microsoft YaHei UI", 9F);
             subtitle.ForeColor = Theme.Muted;
 
-            rbNpx = new RadioButton();
-            rbNpx.Text = "npx 启动（无需本地安装）";
-            rbNpx.Location = new Point(16, 70);
-            rbNpx.AutoSize = true;
-            rbNpx.ForeColor = Theme.Text;
-            rbNpx.Font = new Font("Microsoft YaHei UI", 9F);
+            badge = new StatusBadge();
+            badge.Location = new Point(20, 84);
+            badge.Size = new Size(224, 22);
+
+            Panel divider = new Panel();
+            divider.Location = new Point(20, 116);
+            divider.Size = new Size(224, 1);
+            divider.BackColor = Theme.PanelEdge;
+
+            rbNpx = new OptionCard();
+            rbNpx.Title = "npx 启动";
+            rbNpx.Subtitle = "无需本地安装，自动下载";
+            rbNpx.Location = new Point(20, 130);
             rbNpx.CheckedChanged += delegate
             {
                 if (configuring || !rbNpx.Checked) return;
@@ -618,12 +506,10 @@ namespace DSHLauncher
                 UpdateStatusText();
             };
 
-            rbSource = new RadioButton();
-            rbSource.Text = "源码目录启动";
-            rbSource.Location = new Point(16, 92);
-            rbSource.AutoSize = true;
-            rbSource.ForeColor = Theme.Text;
-            rbSource.Font = new Font("Microsoft YaHei UI", 9F);
+            rbSource = new OptionCard();
+            rbSource.Title = "源码目录启动";
+            rbSource.Subtitle = "使用本地 DSH 源码运行";
+            rbSource.Location = new Point(20, 196);
             rbSource.CheckedChanged += delegate
             {
                 if (configuring || !rbSource.Checked) return;
@@ -641,8 +527,8 @@ namespace DSHLauncher
 
             btnStart = new RoundedButton();
             btnStart.Text = "启动DSH / 重新打开窗口";
-            btnStart.Location = new Point(16, 122);
-            btnStart.Size = new Size(196, 46);
+            btnStart.Location = new Point(20, 268);
+            btnStart.Size = new Size(224, 46);
             btnStart.FillColor = Theme.Accent;
             btnStart.HoverColor = Theme.AccentHover;
             btnStart.PressColor = Theme.AccentPress;
@@ -650,22 +536,29 @@ namespace DSHLauncher
 
             btnStop = new RoundedButton();
             btnStop.Text = "关闭DSH";
-            btnStop.Location = new Point(16, 180);
-            btnStop.Size = new Size(196, 46);
+            btnStop.Location = new Point(20, 322);
+            btnStop.Size = new Size(224, 46);
             btnStop.FillColor = Theme.Danger;
             btnStop.HoverColor = Theme.DangerHover;
             btnStop.PressColor = Theme.DangerPress;
             btnStop.Click += delegate { ThreadPool.QueueUserWorkItem(delegate { StopDsh(); }); };
 
+            infoCard = new Card();
+            infoCard.Location = new Point(20, 384);
+            infoCard.Size = new Size(224, 128);
+
             status = new Label();
-            status.Location = new Point(16, 236);
-            status.Size = new Size(196, 140);
+            status.Location = new Point(14, 10);
+            status.Size = new Size(196, 108);
+            status.BackColor = Theme.Card;
             status.ForeColor = Theme.Muted;
-            status.Font = new Font("Microsoft YaHei UI", 9F);
+            status.Font = new Font("Microsoft YaHei UI", 8.5F);
+
+            infoCard.Controls.Add(status);
 
             changeLink = new LinkLabel();
             changeLink.Text = "更改DSH目录...";
-            changeLink.Location = new Point(16, 382);
+            changeLink.Location = new Point(20, 526);
             changeLink.AutoSize = true;
             changeLink.LinkColor = Theme.Accent;
             changeLink.ActiveLinkColor = Theme.AccentHover;
@@ -687,11 +580,13 @@ namespace DSHLauncher
 
             p.Controls.Add(title);
             p.Controls.Add(subtitle);
+            p.Controls.Add(badge);
+            p.Controls.Add(divider);
             p.Controls.Add(rbNpx);
             p.Controls.Add(rbSource);
             p.Controls.Add(btnStart);
             p.Controls.Add(btnStop);
-            p.Controls.Add(status);
+            p.Controls.Add(infoCard);
             p.Controls.Add(changeLink);
 
             UpdateStatusText();
@@ -702,9 +597,9 @@ namespace DSHLauncher
             base.OnLoad(e);
             try
             {
-                split.Panel1MinSize = 200;
-                split.Panel2MinSize = 360;
-                split.SplitterDistance = 230;
+                split.Panel1MinSize = 250;
+                split.Panel2MinSize = 440;
+                split.SplitterDistance = 266;
             }
             catch { }
 
@@ -935,6 +830,7 @@ namespace DSHLauncher
                 if (ProbeHttp())
                 {
                     Log("  服务已在运行，重新打开窗口。");
+                    badge.SetState("运行中", Theme.StatusOk);
                     OpenAppWindow();
                     return;
                 }
@@ -964,6 +860,7 @@ namespace DSHLauncher
                 }
 
                 Log("  服务就绪。");
+                badge.SetState("运行中", Theme.StatusOk);
                 OpenAppWindow();
             }
             catch (Exception ex)
@@ -1044,6 +941,7 @@ namespace DSHLauncher
             serverProc.BeginErrorReadLine();
 
             Log("  已启动 dsh web（PID " + serverProcId + "）。");
+            badge.SetState("启动中", Theme.StatusWarn);
         }
 
         void OpenAppWindow()
@@ -1109,6 +1007,7 @@ namespace DSHLauncher
                 {
                     Log("  未找到由本启动器启动的服务。可打开任务管理器结束命令行含 apps\\cli\\src\\bin.ts 的 node.exe。");
                 }
+                badge.SetState("已停止", Theme.StatusIdle);
             }
             catch (Exception ex)
             {
