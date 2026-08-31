@@ -192,7 +192,7 @@ namespace DSHLauncher
                 using (Pen p = new Pen(Theme.Muted)) g.DrawEllipse(p, cx - 5, cy - 5, 10, 10);
             }
 
-            Color titleColor = Checked ? Theme.Text : Color.FromArgb(212, 216, 224);
+            Color titleColor = Checked ? Theme.Text : Color.FromArgb(222, 222, 220);
             TextRenderer.DrawText(g, Title, Font, new Point(cx + 14, 10), titleColor, TextFormatFlags.NoPadding);
             TextRenderer.DrawText(g, Subtitle, new Font("Microsoft YaHei UI", 8.5F),
                 new Point(cx + 14, 30), Theme.Muted, TextFormatFlags.NoPadding);
@@ -288,31 +288,31 @@ namespace DSHLauncher
 
     static class Theme
     {
-        public static readonly Color Bg = Color.FromArgb(21, 23, 29);
-        public static readonly Color Text = Color.FromArgb(228, 231, 238);
-        public static readonly Color Muted = Color.FromArgb(132, 140, 154);
-        public static readonly Color HeaderBg = Color.FromArgb(15, 17, 21);
-        public static readonly Color HeaderText = Color.FromArgb(172, 178, 190);
-        public static readonly Color PanelEdge = Color.FromArgb(42, 46, 55);
-        public static readonly Color Card = Color.FromArgb(30, 33, 41);
-        public static readonly Color CardHi = Color.FromArgb(38, 42, 52);
-        public static readonly Color CardEdge = Color.FromArgb(50, 55, 66);
-        public static readonly Color LogBg = Color.FromArgb(14, 16, 20);
-        public static readonly Color LogText = Color.FromArgb(206, 210, 218);
-        public static readonly Color Accent = Color.FromArgb(88, 118, 255);
-        public static readonly Color AccentHover = Color.FromArgb(110, 138, 255);
-        public static readonly Color AccentPress = Color.FromArgb(62, 90, 222);
-        public static readonly Color AccentSoft = Color.FromArgb(44, 52, 80);
-        public static readonly Color Danger = Color.FromArgb(224, 72, 77);
-        public static readonly Color DangerHover = Color.FromArgb(240, 90, 94);
-        public static readonly Color DangerPress = Color.FromArgb(190, 50, 55);
-        public static readonly Color ScrollTrack = Color.FromArgb(36, 40, 48);
-        public static readonly Color ScrollThumb = Color.FromArgb(72, 78, 90);
-        public static readonly Color ScrollThumbHover = Color.FromArgb(92, 99, 113);
-        public static readonly Color ScrollThumbDrag = Color.FromArgb(112, 120, 136);
-        public static readonly Color StatusOk = Color.FromArgb(72, 200, 120);
-        public static readonly Color StatusWarn = Color.FromArgb(240, 180, 88);
-        public static readonly Color StatusIdle = Color.FromArgb(112, 120, 134);
+        public static readonly Color Bg = Color.FromArgb(25, 25, 27);
+        public static readonly Color Text = Color.FromArgb(236, 236, 234);
+        public static readonly Color Muted = Color.FromArgb(152, 152, 150);
+        public static readonly Color HeaderBg = Color.FromArgb(18, 18, 20);
+        public static readonly Color HeaderText = Color.FromArgb(176, 176, 174);
+        public static readonly Color PanelEdge = Color.FromArgb(44, 44, 46);
+        public static readonly Color Card = Color.FromArgb(33, 33, 35);
+        public static readonly Color CardHi = Color.FromArgb(42, 42, 44);
+        public static readonly Color CardEdge = Color.FromArgb(52, 52, 54);
+        public static readonly Color LogBg = Color.FromArgb(17, 17, 19);
+        public static readonly Color LogText = Color.FromArgb(212, 212, 210);
+        public static readonly Color Accent = Color.FromArgb(198, 198, 202);
+        public static readonly Color AccentHover = Color.FromArgb(218, 218, 222);
+        public static readonly Color AccentPress = Color.FromArgb(170, 170, 174);
+        public static readonly Color AccentSoft = Color.FromArgb(46, 46, 48);
+        public static readonly Color Danger = Color.FromArgb(200, 82, 82);
+        public static readonly Color DangerHover = Color.FromArgb(216, 96, 96);
+        public static readonly Color DangerPress = Color.FromArgb(176, 64, 64);
+        public static readonly Color ScrollTrack = Color.FromArgb(36, 36, 38);
+        public static readonly Color ScrollThumb = Color.FromArgb(74, 74, 76);
+        public static readonly Color ScrollThumbHover = Color.FromArgb(94, 94, 96);
+        public static readonly Color ScrollThumbDrag = Color.FromArgb(114, 114, 116);
+        public static readonly Color StatusOk = Color.FromArgb(96, 188, 114);
+        public static readonly Color StatusWarn = Color.FromArgb(216, 176, 96);
+        public static readonly Color StatusIdle = Color.FromArgb(122, 122, 120);
     }
 
     /// <summary>
@@ -395,6 +395,16 @@ namespace DSHLauncher
             if (e.Button == MouseButtons.Left) { dragging = false; Capture = false; }
         }
 
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            base.OnMouseWheel(e);
+            if (maxPos <= 0 || Scrolled == null) return;
+            int newPos = pos - (e.Delta / 120) * 3;
+            pos = Math.Max(0, Math.Min(newPos, maxPos));
+            Invalidate();
+            Scrolled(pos);
+        }
+
         int ThumbHeight()
         {
             int trackH = Height;
@@ -447,7 +457,7 @@ namespace DSHLauncher
             DetectUrls = false;
             WordWrap = true;
             HideSelection = false;
-            ScrollBars = RichTextBoxScrollBars.None;
+            ScrollBars = RichTextBoxScrollBars.Vertical; // native scrolling stays on; the bar itself is clipped out of view
             ShortcutsEnabled = true;
         }
 
@@ -465,32 +475,45 @@ namespace DSHLauncher
         }
 
         [DllImport("user32.dll")]
+        static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, ref POINT lParam);
+
+        [DllImport("user32.dll")]
         static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, ref RECT lParam);
 
         [DllImport("user32.dll")]
         static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
 
         [StructLayout(LayoutKind.Sequential)]
+        struct POINT { public int X; public int Y; }
+
+        [StructLayout(LayoutKind.Sequential)]
         struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
 
+        const int EM_SETSCROLLPOS = 0x04DE;
         const int EM_SETRECT = 0x00B3;
-        int rightInset = 0;
+        int rightInsetPixels = 0;
 
         /// <summary>
-        /// Reserve a right-side strip for the watermark: the text formats and
-        /// scrolls only in the area left of the strip, so log lines never run
-        /// underneath the watermark image.
+        /// Reserve a right-side strip for the watermark by shrinking the
+        /// RichEdit format rectangle. The native scrollbar stays enabled, so
+        /// wheel scrolling keeps working.
         /// </summary>
         public void SetWatermarkInset(int inset)
         {
-            rightInset = inset;
+            rightInsetPixels = inset;
             ApplyContentRect();
         }
 
         void ApplyContentRect()
         {
-            if (!IsHandleCreated || rightInset <= 0) return;
-            RECT rc = new RECT { Left = 0, Top = 0, Right = Math.Max(0, Width - rightInset), Bottom = Height };
+            if (!IsHandleCreated || rightInsetPixels <= 0) return;
+            RECT rc = new RECT
+            {
+                Left = 0,
+                Top = 0,
+                Right = Math.Max(0, ClientSize.Width - rightInsetPixels),
+                Bottom = ClientSize.Height
+            };
             SendMessage(Handle, EM_SETRECT, IntPtr.Zero, ref rc);
         }
 
@@ -504,6 +527,12 @@ namespace DSHLauncher
         {
             base.OnResize(e);
             ApplyContentRect();
+        }
+
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            base.OnMouseEnter(e);
+            Focus();
         }
 
         // ---- themed scrollbar sync ----
@@ -525,8 +554,6 @@ namespace DSHLauncher
 
         const int SB_VERT = 1;
         const int SIF_ALL = 0x17;
-        const int WM_VSCROLL = 0x0115;
-        const int SB_THUMBPOSITION = 4;
 
         ThemeVScroll vbar;
 
@@ -540,7 +567,9 @@ namespace DSHLauncher
         void SetScrollPos(int newPos)
         {
             if (!IsHandleCreated) return;
-            SendMessage(Handle, WM_VSCROLL, new IntPtr(SB_THUMBPOSITION | (newPos << 16)), IntPtr.Zero);
+            POINT pt = new POINT { X = 0, Y = newPos };
+            SendMessage(Handle, EM_SETSCROLLPOS, IntPtr.Zero, ref pt);
+            Invalidate();
             SyncVBar();
         }
 
@@ -563,6 +592,12 @@ namespace DSHLauncher
             SyncVBar();
         }
 
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            base.OnMouseWheel(e);
+            SyncVBar();
+        }
+
     }
 
     /// <summary>
@@ -573,7 +608,7 @@ namespace DSHLauncher
     {
         readonly Image image;
 
-        public Watermark(Image img)
+        public Watermark(Image img, int displayWidth)
         {
             image = img;
             // SupportsTransparentBackColor keeps the PNG alpha channel. Do NOT
@@ -582,7 +617,8 @@ namespace DSHLauncher
             // painting and leaves a grey rectangle behind).
             SetStyle(ControlStyles.SupportsTransparentBackColor | ControlStyles.UserPaint, true);
             BackColor = Color.Transparent;
-            Size = img.Size;
+            int h = Math.Max(1, (int)(img.Height * (float)displayWidth / Math.Max(1, img.Width)));
+            Size = new Size(displayWidth, h);
         }
 
         // Mouse pass-through: route hit-testing to the log view underneath.
@@ -598,7 +634,7 @@ namespace DSHLauncher
 
         protected override void OnPaint(PaintEventArgs e)
         {
-            if (image != null) e.Graphics.DrawImage(image, 0, 0, image.Width, image.Height);
+            if (image != null) e.Graphics.DrawImage(image, 0, 0, Width, Height);
         }
     }
 
@@ -689,6 +725,7 @@ namespace DSHLauncher
             split.Dock = DockStyle.Fill;
             split.FixedPanel = FixedPanel.Panel1;
             split.SplitterWidth = 6;
+            split.IsSplitterFixed = true;
             split.BackColor = Theme.PanelEdge;
             split.Panel2.BackColor = Theme.LogBg;
 
@@ -708,14 +745,28 @@ namespace DSHLauncher
 
             // ---------- log view ----------
             log = new LogView();
-            log.Dock = DockStyle.Fill;
+            log.Location = new Point(0, 0);
+
+            // The holder clips the log's native scrollbar out of view while
+            // RichEdit keeps managing scrolling (wheel, ranges) natively.
+            Panel logHolder = new Panel();
+            logHolder.Dock = DockStyle.Fill;
+            logHolder.BackColor = Theme.LogBg;
+            logHolder.Controls.Add(log);
 
             ThemeVScroll vbar = new ThemeVScroll();
             vbar.Dock = DockStyle.Right;
 
-            split.Panel2.Controls.Add(log);
+            split.Panel2.Controls.Add(logHolder);
             split.Panel2.Controls.Add(vbar);
             split.Panel2.Controls.Add(header);
+
+            logHolder.Resize += delegate
+            {
+                log.Width = logHolder.ClientSize.Width + 20;   // overflow pushes the native bar outside
+                log.Height = logHolder.ClientSize.Height;
+                logHolder.Region = new Region(new Rectangle(0, 0, logHolder.ClientSize.Width, logHolder.ClientSize.Height));
+            };
 
             AddWatermark();
 
@@ -734,7 +785,7 @@ namespace DSHLauncher
                 using (Stream rs = Assembly.GetExecutingAssembly().GetManifestResourceStream("DSHLauncher.watermark.png"))
                 {
                     if (rs == null) return;
-                    wm = new Watermark(new Bitmap(rs));
+                    wm = new Watermark(new Bitmap(rs), 160); // scaled down so the reserved strip stays slim
                 }
                 split.Panel2.Controls.Add(wm);
                 wm.BringToFront();
@@ -742,7 +793,7 @@ namespace DSHLauncher
                 PositionWatermark();
                 // Keep log text out of the watermark strip: format and scroll
                 // only in the area left of the image.
-                log.SetWatermarkInset(wm.Width + 28);
+                log.SetWatermarkInset(wm.Width + 24);
             }
             catch { }
         }
@@ -821,6 +872,7 @@ namespace DSHLauncher
             btnStart.Location = new Point(20, 268);
             btnStart.Size = new Size(224, 46);
             btnStart.FillColor = Theme.Accent;
+            btnStart.ForeColor = Color.FromArgb(26, 26, 28); // dark text on the light button
             btnStart.HoverColor = Theme.AccentHover;
             btnStart.PressColor = Theme.AccentPress;
             btnStart.Click += delegate { btnStart.Enabled = false; ThreadPool.QueueUserWorkItem(delegate { StartOrReopen(); }); };
@@ -829,9 +881,9 @@ namespace DSHLauncher
             btnStop.Text = "关闭DSH";
             btnStop.Location = new Point(20, 322);
             btnStop.Size = new Size(224, 46);
-            btnStop.FillColor = Theme.Danger;
-            btnStop.HoverColor = Theme.DangerHover;
-            btnStop.PressColor = Theme.DangerPress;
+            btnStop.FillColor = Color.FromArgb(44, 44, 46);     // neutral grey, no loud red
+            btnStop.HoverColor = Color.FromArgb(56, 56, 58);
+            btnStop.PressColor = Color.FromArgb(36, 36, 38);
             btnStop.Click += delegate { ThreadPool.QueueUserWorkItem(delegate { StopDsh(); }); };
 
             infoCard = new Card();
