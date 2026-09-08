@@ -8,6 +8,7 @@ using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -18,6 +19,13 @@ namespace DSHLauncher
         [STAThread]
         static int Main(string[] args)
         {
+            try
+            {
+                // npm registry 只接受 TLS 1.2+；.NET Framework 默认协议可能握手失败
+                ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+            }
+            catch { }
+
             AppDomain.CurrentDomain.UnhandledException += delegate (object s, UnhandledExceptionEventArgs e)
             {
                 WriteCrash(e.ExceptionObject as Exception);
@@ -688,9 +696,11 @@ namespace DSHLauncher
         // ---- runtime state ----
         Process serverProc = null;
         string serverProcId = null;
+        string webUrl = null;           // dsh web 打印的带 token 认证地址（跨线程：string 引用赋值原子）
         string dshRoot = null;          // resolved DeepSeek Harness root (source mode)
         string launchMode = "npx";      // "npx" | "source"
         bool configuring = false;       // guard for radio events during startup
+        string dshVersion = null;       // detected local DSH version
 
         // ---- controls ----
         SplitContainer split;
@@ -980,6 +990,9 @@ namespace DSHLauncher
                 Log("> 启动方式: npx @deepseek-ai/dsh（无需本地安装，首次运行自动下载）");
             }
             UpdateStatusText();
+
+            // 版本检测与更新检查（后台线程，不阻塞界面）
+            ThreadPool.QueueUserWorkItem(delegate { DetectVersionAndCheckUpdate(); });
         }
 
         // ---------- launch mode + DSH root resolution ----------
@@ -1024,8 +1037,10 @@ namespace DSHLauncher
             string modeText = (launchMode == "npx")
                 ? "npx @deepseek-ai/dsh"
                 : "源码目录\nDSH目录: " + root;
+            string ver = dshVersion == null ? "读取中…" : dshVersion;
             status.Text = "启动方式: " + modeText
-                + "\n\n监听:  " + Url
+                + "\nDSH版本: " + ver
+                + "\n监听:  " + Url
                 + "\n日志:  %TEMP%\\dsh-web.*.log";
         }
 
@@ -1144,6 +1159,211 @@ namespace DSHLauncher
             }
         }
 
+        // ---- version detection & update check ----
+
+        string ReadPackageVersion(string packageDir)
+        {
+            try
+            {
+                string pkg = Path.Combine(packageDir, "package.json");
+                if (!File.Exists(pkg)) return null;
+                string text = File.ReadAllText(pkg);
+                Match m = Regex.Match(text, "\"version\"\\s*:\\s*\"([^\"]+)\"");
+                return m.Success ? m.Groups[1].Value : null;
+            }
+            catch { return null; }
+        }
+
+        void DetectVersionAndCheckUpdate()
+        {
+            string local = null;
+            if (launchMode == "source")
+            {
+                if (IsValidDshRoot(dshRoot)) local = ReadPackageVersion(dshRoot);
+            }
+            else
+            {
+                // npx 模式：若本机全局安装了 dsh，以它近似当前版本；否则 npx 按需下载，无法预知
+                string globalDir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                    "npm", "node_modules", "@deepseek-ai", "dsh");
+                if (Directory.Exists(globalDir)) local = ReadPackageVersion(globalDir);
+            }
+            dshVersion = local;
+            RefreshStatusText();
+
+            Dictionary<string, string> tags = QueryNpmDistTags();
+            if (tags == null || tags.Count == 0)
+            {
+                if (local != null)
+                    Log("> 已读取 DSH 版本 " + local + "（无法连接 npm registry，跳过更新检查）。");
+                else
+                    Log("> 未能读取本地 DSH 版本，且无法连接 npm registry。");
+                return;
+            }
+
+            string latest = tags.ContainsKey("latest") ? tags["latest"] : null; // 正式/推荐线
+            string rc = tags.ContainsKey("rc") ? tags["rc"]
+                      : (tags.ContainsKey("next") ? tags["next"] : null);      // RC 线
+            string alpha = tags.ContainsKey("alpha") ? tags["alpha"] : null;   // Alpha 线
+
+            Log("> npm 版本线: 正式/推荐(latest)=" + (latest ?? "-")
+                + ", RC=" + (rc ?? "-") + ", Alpha=" + (alpha ?? "-"));
+
+            if (local == null)
+            {
+                Log("> 当前 npx 模式将使用 npm 推荐版本（latest）: " + (latest ?? "-") + "。");
+                return;
+            }
+
+            // 按本地版本后缀判定它属于哪条线，并用该线最新版对比
+            string lv = local.ToLowerInvariant();
+            string lineName;
+            string lineHead;
+            if (lv.Contains("-alpha") || lv.Contains("-beta")) { lineName = "Alpha"; lineHead = alpha; }
+            else if (lv.Contains("-rc")) { lineName = "RC"; lineHead = rc ?? latest; }
+            else { lineName = "稳定/正式"; lineHead = latest; }
+
+            if (String.IsNullOrEmpty(lineHead))
+            {
+                Log("> 本地 DSH " + local + "（" + lineName + " 线，npm 无对应版本可对比）。");
+                return;
+            }
+            int cmp = CompareVersions(lineHead, local);
+            if (cmp > 0)
+                Log("> 本地 DSH " + local + "（" + lineName + " 线）有新版: " + lineHead + "。");
+            else
+                Log("> 本地 DSH " + local + " 已是 " + lineName + " 线最新版本。");
+        }
+
+        /// <summary>查询 npm dist-tags（latest / next / rc / alpha 等版本线标签）。</summary>
+        Dictionary<string, string> QueryNpmDistTags()
+        {
+            // 依次尝试：npm 配置的 registry（如国内镜像）→ 官方 registry
+            List<string> endpoints = new List<string>();
+            string configured = ReadNpmRegistry();
+            if (configured != null) endpoints.Add(configured);
+            endpoints.Add("https://registry.npmjs.org");
+
+            foreach (string endpoint in endpoints)
+            {
+                try
+                {
+                    string url = endpoint.TrimEnd('/') + "/@deepseek-ai/dsh";
+                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                    req.Method = "GET";
+                    req.Timeout = 10000;
+                    req.UserAgent = "DSHLauncher";
+                    using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                    using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                    {
+                        string body = sr.ReadToEnd();
+                        Match dt = Regex.Match(body, "\"dist-tags\"\\s*:\\s*\\{(.*?)\\}", RegexOptions.Singleline);
+                        if (!dt.Success) return new Dictionary<string, string>();
+                        Dictionary<string, string> tags = new Dictionary<string, string>();
+                        foreach (Match m in Regex.Matches(dt.Groups[1].Value, "\"([A-Za-z0-9_-]+)\"\\s*:\\s*\"([^\"]+)\""))
+                            tags[m.Groups[1].Value] = m.Groups[2].Value;
+                        if (tags.Count > 0) return tags;
+                    }
+                }
+                catch { }
+            }
+            return null;
+        }
+
+        /// <summary>读取 ~/.npmrc 中配置的 registry（便于走国内镜像）；未配置返回 null。</summary>
+        static string ReadNpmRegistry()
+        {
+            try
+            {
+                string npmrc = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".npmrc");
+                if (File.Exists(npmrc))
+                {
+                    foreach (string line in File.ReadAllLines(npmrc))
+                    {
+                        string t = line.Trim();
+                        if (t.StartsWith("registry=", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string v = t.Substring("registry=".Length).Trim();
+                            if (v.Length > 0) return v.TrimEnd('/');
+                        }
+                    }
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        void RefreshStatusText()
+        {
+            if (status == null) return;
+            if (status.InvokeRequired) status.BeginInvoke((Action)delegate { UpdateStatusText(); });
+            else UpdateStatusText();
+        }
+
+        /// <summary>Semver 比较：a &lt; b 返回负数，a == b 返回 0，a &gt; b 返回正数。</summary>
+        static int CompareVersions(string a, string b)
+        {
+            try
+            {
+                a = a.Trim().TrimStart('v');
+                b = b.Trim().TrimStart('v');
+                string[] ac = a.Split('-');
+                string[] bc = b.Split('-');
+                int[] an = ParseVersionCore(ac[0]);
+                int[] bn = ParseVersionCore(bc[0]);
+                for (int i = 0; i < an.Length && i < bn.Length; i++)
+                    if (an[i] != bn[i]) return an[i].CompareTo(bn[i]);
+                if (an.Length != bn.Length) return an.Length.CompareTo(bn.Length);
+                bool aPre = ac.Length > 1, bPre = bc.Length > 1;
+                if (aPre != bPre) return aPre ? -1 : 1; // 稳定版大于预发布
+                if (!aPre) return 0;
+                return ComparePrerelease(ac[1], bc[1]);
+            }
+            catch { return String.Compare(a, b, StringComparison.Ordinal); }
+        }
+
+        static int[] ParseVersionCore(string s)
+        {
+            string[] parts = s.Split('.');
+            int[] r = new int[3];
+            for (int i = 0; i < 3; i++)
+            {
+                int v = 0;
+                if (i < parts.Length) int.TryParse(parts[i], out v);
+                r[i] = v;
+            }
+            return r;
+        }
+
+        static int ComparePrerelease(string a, string b)
+        {
+            string[] as_ = a.Split('.');
+            string[] bs = b.Split('.');
+            int n = Math.Min(as_.Length, bs.Length);
+            for (int i = 0; i < n; i++)
+            {
+                int x, y;
+                bool ax = int.TryParse(as_[i], out x);
+                bool by = int.TryParse(bs[i], out y);
+                if (ax && by)
+                {
+                    if (x != y) return x.CompareTo(y);
+                }
+                else if (ax != by)
+                {
+                    return ax ? -1 : 1; // 数字段小于字母段
+                }
+                else
+                {
+                    int c = String.Compare(as_[i], bs[i], StringComparison.Ordinal);
+                    if (c != 0) return c;
+                }
+            }
+            return as_.Length.CompareTo(bs.Length);
+        }
+
         // ---- HTTP readiness probe ----
         bool ProbeHttp()
         {
@@ -1155,8 +1375,16 @@ namespace DSHLauncher
                 req.AllowAutoRedirect = false;
                 using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
                 {
-                    return resp.StatusCode == HttpStatusCode.OK;
+                    // 新版 dsh web 对未带 token 的请求返回 401：只要收到 HTTP
+                    // 响应就说明服务已在线，不再要求 200。
+                    return true;
                 }
+            }
+            catch (WebException we)
+            {
+                // 4xx/5xx 会抛 WebException 但带有 Response，同样说明服务在线；
+                // 连接被拒绝 / 超时则没有 Response。
+                return we.Response != null;
             }
             catch
             {
@@ -1173,6 +1401,7 @@ namespace DSHLauncher
                 if (ProbeHttp())
                 {
                     Log("  服务已在运行，重新打开窗口。");
+                    Log("  提示: 新版 dsh web 需要启动时生成的 token 才能进入；若页面提示未授权，请先点「关闭DSH」再重新启动。");
                     badge.SetState("运行中", Theme.StatusOk);
                     OpenAppWindow();
                     return;
@@ -1185,7 +1414,8 @@ namespace DSHLauncher
                 for (int i = 0; i < 60; i++)
                 {
                     Thread.Sleep(500);
-                    if (ProbeHttp()) { ready = true; break; }
+                    // 出现 `dsh web:` 就绪行即视为就绪（比 HTTP 轮询更快更可靠）
+                    if (ProbeHttp() || webUrl != null) { ready = true; break; }
                     if (serverProc != null && serverProc.HasExited) break;
                 }
 
@@ -1267,11 +1497,16 @@ namespace DSHLauncher
                 psi.Arguments = "--import tsx/esm apps/cli/src/bin.ts web --no-open --port " + port;
             }
 
+            webUrl = null; // 每次启动前重置认证地址
             serverProc = new Process();
             serverProc.StartInfo = psi;
             serverProc.OutputDataReceived += delegate (object s, DataReceivedEventArgs e)
             {
-                if (!String.IsNullOrEmpty(e.Data)) Log("   " + e.Data);
+                if (!String.IsNullOrEmpty(e.Data))
+                {
+                    TryCaptureWebUrl(e.Data);
+                    Log("   " + e.Data);
+                }
             };
             serverProc.ErrorDataReceived += delegate (object s, DataReceivedEventArgs e)
             {
@@ -1287,8 +1522,27 @@ namespace DSHLauncher
             badge.SetState("启动中", Theme.StatusWarn);
         }
 
+        /// <summary>
+        /// 捕获 dsh web 打印的 `dsh web: <url>` 就绪行中的认证地址。新版 dsh
+        /// web 的根路径需要启动 token 才能访问，token 只出现在该输出行里。
+        /// </summary>
+        void TryCaptureWebUrl(string data)
+        {
+            string line = data.TrimStart();
+            if (!line.StartsWith("dsh web: ", StringComparison.Ordinal)) return;
+            string rest = line.Substring("dsh web: ".Length).Trim();
+            int sp = rest.IndexOf(' ');
+            if (sp > 0) rest = rest.Substring(0, sp); // 去掉可选的 " (LAN: ...)"
+            if (rest.StartsWith("http://") || rest.StartsWith("https://"))
+            {
+                webUrl = rest;
+                Log("  -> 已捕获 DSH Web 认证地址，将用它打开窗口。");
+            }
+        }
+
         void OpenAppWindow()
         {
+            string target = (webUrl != null && webUrl.Length > 0) ? webUrl : Url;
             string browser = null;
             if (File.Exists(EdgePath)) browser = EdgePath;
             else if (File.Exists(ChromePath)) browser = ChromePath;
@@ -1297,12 +1551,12 @@ namespace DSHLauncher
             {
                 if (browser != null)
                 {
-                    Process.Start(browser, "--app=" + Url + " --window-size=1440,900");
+                    Process.Start(browser, "--app=\"" + target + "\" --window-size=1440,900");
                     Log("  已打开独立桌面窗口（--app 模式）。");
                 }
                 else
                 {
-                    Process.Start(Url);
+                    Process.Start(target);
                     Log("  未找到 Edge/Chrome，已用默认浏览器打开。");
                 }
             }
